@@ -80,6 +80,7 @@ Suggested notebooks:
 Audio files are not stored in git; only the folder structure is kept (via `.gitkeep` files). Put the datasets in place by hand:
 
 - **Detector data** goes into `data/raw/detection/drone/` and `data/raw/detection/no_drone/`. The `no_drone` set should cover the sounds the model will hear in practice: wind, traffic, birds, speech, silence.
+  - Source: [DADS (Drone Audio Detection Samples)](https://huggingface.co/datasets/geronimobasso/drone-audio-detection-samples), MIT license. 163,591 drone clips (27 h, avg. 0.6 s) and 16,729 no-drone clips (34 h, avg. 7.3 s); 16 kHz, 16-bit, mono WAV. Note the clip-count imbalance is the reverse of the duration imbalance.
 - **Classifier data** goes into `data/raw/classification/<drone_type>/`, one folder per class. The folder name is the label.
 - **Recordings to analyse** go into `data/inference/`.
 
