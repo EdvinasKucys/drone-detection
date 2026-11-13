@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.ipynb_checkpoints/
+
+# Data: audio and generated features are too large for git, keep only folder structure
+data/**
+!data/**/
+!data/**/.gitkeep
+
+# Trained model weights
+models/**
+!models/**/
+!models/**/.gitkeep
+
+# Generated outputs
+results/**
+!results/**/
+!results/**/.gitkeep
+
+.DS_Store
