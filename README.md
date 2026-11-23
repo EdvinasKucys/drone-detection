@@ -47,6 +47,9 @@ drone-detection/
 │
 ├── notebooks/                  # Experiments and model training (see below)
 │
+├── scripts/                    # One-off helper scripts
+│   └── download_dads.py        #   downloads the DADS dataset into data/raw/detection/
+│
 ├── src/drone_detection/        # Code shared between notebooks and the final pipeline
 │   ├── preprocessing/
 │   │   ├── loading.py          #   reading and resampling audio
@@ -77,12 +80,36 @@ Suggested notebooks:
 
 ## Data
 
-Audio files are not stored in git; only the folder structure is kept (via `.gitkeep` files). Put the datasets in place by hand:
+Audio files are not stored in git; only the folder structure is kept (via `.gitkeep` files). `.gitignore` excludes everything under `data/` except those `.gitkeep` files, so downloaded audio is never committed.
 
 - **Detector data** goes into `data/raw/detection/drone/` and `data/raw/detection/no_drone/`. The `no_drone` set should cover the sounds the model will hear in practice: wind, traffic, birds, speech, silence.
   - Source: [DADS (Drone Audio Detection Samples)](https://huggingface.co/datasets/geronimobasso/drone-audio-detection-samples), MIT license. 163,591 drone clips (27 h, avg. 0.6 s) and 16,729 no-drone clips (34 h, avg. 7.3 s); 16 kHz, 16-bit, mono WAV. Note the clip-count imbalance is the reverse of the duration imbalance.
+  - Download it with the script below.
 - **Classifier data** goes into `data/raw/classification/<drone_type>/`, one folder per class. The folder name is the label.
 - **Recordings to analyse** go into `data/inference/`.
+
+### Downloading DADS
+
+```bash
+uv run scripts/download_dads.py
+```
+
+The script declares its own dependencies (`huggingface_hub`, `pyarrow`, `tqdm`) inline, so `uv run` installs them automatically. It downloads the dataset's 39 Parquet shards (~6.8 GB in total) one at a time, writes each clip out as a WAV file and then deletes the shard:
+
+```
+data/raw/detection/drone/dads_<shard>_<row>.wav      # label 1
+data/raw/detection/no_drone/dads_<shard>_<row>.wav   # label 0
+```
+
+The extracted WAVs need roughly 38 GB of disk space. Finished shards are recorded in `data/raw/detection/.hf_download/`, so if the download is interrupted, re-running the command resumes from the first unfinished shard.
+
+Options:
+
+| Flag | Effect |
+|---|---|
+| `--max-shards N` | only process the first N shards, useful for a quick test (one shard is ~170 MB) |
+| `--keep-parquet` | keep the Parquet shards in `data/raw/detection/.hf_download/` instead of deleting them |
+| `--out-dir PATH` | extract somewhere other than `data/raw/detection/` |
 
 ## Setup
 
@@ -94,7 +121,7 @@ uv sync
 
 ## Usage
 
-1. Put the data into `data/raw/` as described above.
+1. Put the data into `data/raw/` as described above (`uv run scripts/download_dads.py` for the detector data).
 2. Run the notebooks in order to preprocess the data and train both models.
 3. Run the full pipeline on a long recording:
 
