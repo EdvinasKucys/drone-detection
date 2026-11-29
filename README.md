@@ -50,6 +50,10 @@ Then, inside the repository:
 
 ```bash
 uv sync
+
+uv pip install ipykernel
+
+uv run python -m ipykernel install --user --name=drone-detection --display-name="Python (drone-detection)"
 ```
 
 This creates a `.venv` folder with every dependency. In a notebook, select the `.venv` kernel to use it.
