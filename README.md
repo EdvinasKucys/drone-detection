@@ -128,12 +128,10 @@ xs, y = next(iter(loader))                                 # xs = {"logmel": (25
 What it does, in order:
 
 1. **Cleaning:** drops recordings that are unreadable, empty (silent), shorter than `min_duration_s`, or exact duplicates. If identical audio appears under two labels, every copy is dropped.
-2. **Segmentation:** cuts every recording into windows of `window_s` seconds.
-3. **Normalization:** z-score normalizes each window, so it has mean 0 and standard deviation 1.
-4. **Features:** computes a log-mel spectrogram and MFCCs of every window.
-5. **Split:** divides the windows into train / validation / test. All windows from one recording go to the same split, so the test set never contains part of a recording the model was trained on.
+2. **Segmentation, normalization & features (streamed):** cuts each recording into windows of `window_s` seconds, z-score normalizes each window in memory, and writes only the requested feature(s) to disk (as `float16` by default, so no intermediate `segments.npy` or unused waveform arrays take up space). On DADS with 1 s windows, `["logmel", "mfcc"]` takes ~5.1 GB on disk (~3.9 GB for `logmel` alone).
+3. **Split:** divides the windows into train / validation / test (stored as lightweight index CSVs). All windows from one recording go to the same split, so the test set never contains part of a recording the model was trained on.
 
-The first run takes about 2.5 minutes on DADS. Every step remembers the settings it ran with, so calling `prepare_data()` again with the same settings takes a few seconds, and changing a setting only redoes the steps it affects.
+Every step remembers the settings it ran with, so calling `prepare_data()` again with the same settings takes a few seconds, and changing a setting only redoes the steps it affects.
 
 ### Arguments
 
@@ -141,7 +139,7 @@ All arguments are optional.
 
 | Argument | Default | Meaning |
 |---|---|---|
-| `feature` | `"logmel"` | Model input that `data.train` / `data.val` / `data.test` hold: `"logmel"` (log-mel spectrogram, shape `(64, 101)` per 1 s window), `"mfcc"` (MFCCs, `(20, 101)`), `"zscore"` (the normalized waveform, `(16000,)`), or a list of these for multi-branch models. All three are always computed; use `data.load(...)` to get others. |
+| `feature` | `"logmel"` | Model input that `data.train` / `data.val` / `data.test` hold: `"logmel"` (log-mel spectrogram, shape `(64, 101)` per 1 s window), `"mfcc"` (MFCCs, `(20, 101)`), `"zscore"` (the normalized waveform, `(16000,)`), or a list of these for multi-branch models. Only the requested feature(s) are written to disk; calling `data.load(...)` computes any other feature on demand. |
 | `raw_dir` | `data/raw/detection` | Folder with the audio, one subfolder per label. The subfolder name is the label. |
 | `min_duration_s` | `0.5` | Recordings shorter than this many seconds are removed during cleaning. |
 | `window_s` | `1.0` | Length of each segment in seconds. Every model input covers this much audio. |
@@ -152,6 +150,7 @@ All arguments are optional.
 | `train`, `val`, `test` | `0.7`, `0.15`, `0.15` | Share of segments in each split. Must sum to 1. Applied to each label separately, so every split has the same drone / no-drone balance. |
 | `seed` | `42` | Random seed for the split. The same seed always gives the same split. |
 | `standardize` | `True` | Scales each log-mel / MFCC frequency band to mean 0 and standard deviation 1, using statistics from the training split only. No effect on `"zscore"`. |
+| `dtype` | `"float16"` | On-disk precision for feature arrays: `"float16"` (default, halves disk space) or `"float32"`. Datasets always return `float32` batches. |
 | `workers` | all CPU cores | Number of processes used for cleaning. |
 | `force` | `False` | Recompute every step, even if its output is up to date. |
 | `verbose` | `True` | Print progress and a summary of the split sizes. |
@@ -159,7 +158,7 @@ All arguments are optional.
 ### What you get back
 
 - `data.train`, `data.val`, `data.test`: datasets of the chosen `feature`. `data.train[i]` returns `(x, y)` read from disk on demand, or `({feature: x, ...}, y)` when `feature` is a list; `len(data.train)` is the number of segments; `to_arrays()` loads the whole split into memory (train is about 5.4 GB for `logmel`, 1.7 GB for `mfcc`, 13 GB for `zscore`). They work directly with a PyTorch `DataLoader`, which reads each batch from disk in one go.
-- `data.load(feature)`: `(train, val, test)` for another feature or list of features, with the same segments in the same order.
+- `data.load(feature)`: `(train, val, test)` for another feature or list of features, with the same segments in the same order. If that feature is not on disk yet, it is computed on demand.
 - `data.label_map`: `{"no_drone": 0, "drone": 1}`, so drone is the positive class.
 - `data.summary()`: input shape, labels and split sizes.
 
