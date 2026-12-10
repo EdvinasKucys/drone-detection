@@ -145,10 +145,12 @@ All arguments are optional.
 | `window_s` | `1.0` | Length of each segment in seconds. Every model input covers this much audio. |
 | `hop_s` | `None` | Time between the starts of consecutive segments. `None` means equal to `window_s`, i.e. no overlap; e.g. `0.5` with a 1 s window gives 50 % overlap and about twice as many segments. |
 | `short` | `"pad"` | What to do with recordings shorter than `window_s`: `"pad"` fills the rest with silence, `"loop"` repeats the recording until the window is full, `"drop"` leaves them out. |
+| `balance_padding` | `True` | When `short="pad"`, cuts long recordings of less-padded classes (such as `no_drone`) into variable-length intervals drawn from the most-padded class's `valid_samples` distribution and right-pads them to `window_s`, so models cannot use padding as a shortcut. |
 | `min_std` | `1e-4` | Segments quieter than this (standard deviation on the \([-1, 1)\) audio scale) are set to all zeros instead of being normalized, so near-silence isn't amplified into loud noise. |
 | `feature_config` | `FeatureConfig()` | Spectrogram settings: `n_fft=400` (25 ms frames), `hop_length=160` (10 ms between frames), `n_mels=64`, `n_mfcc=20`, `fmin=0`, `fmax=8000`. Change with e.g. `FeatureConfig(n_mels=128)`, imported from `drone_detection.preprocessing.features`. |
 | `train`, `val`, `test` | `0.7`, `0.15`, `0.15` | Share of segments in each split. Must sum to 1. Applied to each label separately, so every split has the same drone / no-drone balance. |
-| `seed` | `42` | Random seed for the split. The same seed always gives the same split. |
+| `dataset_size` | `None` | How many segments to keep across all splits: an `int` gives that exact number of observations, a `float` in `(0, 1]` gives that proportion of the dataset, and `None` uses all data. Classes are kept balanced in size within each split without any recording crossing splits. |
+| `seed` | `42` | Random seed for the split (and subsampling when `dataset_size` is set). The same seed always gives the same split. |
 | `standardize` | `True` | Scales each log-mel / MFCC frequency band to mean 0 and standard deviation 1, using statistics from the training split only. No effect on `"zscore"`. |
 | `dtype` | `"float16"` | On-disk precision for feature arrays: `"float16"` (default, halves disk space) or `"float32"`. Datasets always return `float32` batches. |
 | `workers` | all CPU cores | Number of processes used for cleaning. |
@@ -164,7 +166,7 @@ All arguments are optional.
 
 ### Things to keep in mind
 
-- **Padding bias with 1 s windows:** 99 % of DADS drone clips are exactly 0.5 s long, while most no-drone clips are several seconds. With `window_s=1.0`, 91 % of drone segments are padded or looped, but almost no no-drone segments are, so a model can learn to spot the padding instead of the drone. `window_s=0.5` avoids this.
+- **Padding bias with 1 s windows:** 99 % of DADS drone clips are 0.5 s long, while most no-drone clips are several seconds. Without balancing (`balance_padding=False`), 91 % of 1 s drone segments are padded while almost no no-drone segments are, so a model can learn to spot the padding instead of the drone. With `balance_padding=True` (the default when `short="pad"`), long clips in less-padded classes are cut into variable-length chunks matching the most-padded class's `valid_samples` distribution and padded in the same way. Using `window_s=0.5` also avoids padding altogether.
 - **Optimistic test scores on DADS:** the split keeps each DADS file in one split, but many drone files were probably cut from the same longer flights, and DADS doesn't say which. Test on recordings from other sources too.
 
 ## Example model

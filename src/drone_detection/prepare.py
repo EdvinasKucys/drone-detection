@@ -29,7 +29,7 @@ from drone_detection.dataset import FEATURE_FILES, Feature, MultiFeatureDataset,
 from drone_detection.preprocessing import cleaning, features, normalization, segmentation
 from drone_detection.preprocessing.features import FeatureConfig
 from drone_detection.preprocessing.segmentation import ShortMode
-from drone_detection.splits import split_dataset, summarize
+from drone_detection.splits import split_dataset, summarize, validate_dataset_size
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 STAGE_FILE = "_stage_{}.json"
@@ -205,6 +205,7 @@ def _stream_segments_and_features(
     window_s: float,
     hop_s: float | None,
     short: ShortMode,
+    balance_padding: bool,
     min_std: float,
     feature_config: FeatureConfig,
     missing: list[Feature],
@@ -224,10 +225,7 @@ def _stream_segments_and_features(
     window = round(window_s * sample_rate)
     hop = round((hop_s if hop_s is not None else window_s) * sample_rate)
 
-    counts = []
-    for row in files:
-        n = len(segmentation.segment_starts(sf.info(raw_dir / row["path"]).frames, window, hop))
-        counts.append(n if n else (0 if short == "drop" else 1))
+    plans, counts = segmentation.plan_dataset_segments(files, raw_dir, window, hop, short, balance_padding)
     total = sum(counts)
     if total == 0:
         raise ValueError(f"no segments produced for window_s={window_s}, hop_s={hop_s}, short={short!r}")
@@ -287,17 +285,18 @@ def _stream_segments_and_features(
             writer.writerow(["index", "path", "label", "start_s", "fill", "valid_samples"])
 
         index = 0
-        for row, count in zip(tqdm(files, unit="file"), counts):
+        for row, spans, count in zip(tqdm(files, unit="file"), plans, counts):
             if count == 0:
                 continue
             audio, _ = sf.read(raw_dir / row["path"], dtype="int16", always_2d=True)
             audio = audio.mean(axis=1).astype(np.int16)
-            windows, fill = segmentation.segment(audio, sample_rate, window_s, hop_s, short)
-            valid = len(audio) if fill == "pad" else window
+            windows, starts_s, fills, valids = segmentation.extract_file_segments(
+                audio, sample_rate, window_s, hop_s, short, spans
+            )
 
             if writer is not None:
-                for i in range(len(windows)):
-                    writer.writerow([index + i, row["path"], row["label"], round(i * hop / sample_rate, 4), fill, valid])
+                for i, (start_s, fill, valid) in enumerate(zip(starts_s, fills, valids)):
+                    writer.writerow([index + i, row["path"], row["label"], start_s, fill, valid])
             index += len(windows)
 
             if buf_windows is not None and buf_valid is not None:
@@ -305,7 +304,7 @@ def _stream_segments_and_features(
                 while offset < len(windows):
                     take = min(len(windows) - offset, STREAM_CHUNK_ROWS - buf_len)
                     buf_windows[buf_len : buf_len + take] = windows[offset : offset + take]
-                    buf_valid[buf_len : buf_len + take] = valid
+                    buf_valid[buf_len : buf_len + take] = valids[offset : offset + take]
                     buf_len += take
                     offset += take
                     if buf_len == STREAM_CHUNK_ROWS:
@@ -331,11 +330,13 @@ def prepare_data(
     window_s: float = segmentation.DEFAULT_WINDOW_S,
     hop_s: float | None = None,
     short: ShortMode = "pad",
+    balance_padding: bool = True,
     min_std: float = normalization.DEFAULT_MIN_STD,
     feature_config: FeatureConfig = FeatureConfig(),
     train: float = 0.7,
     val: float = 0.15,
     test: float = 0.15,
+    dataset_size: int | float | None = None,
     seed: int = 42,
     standardize: bool = True,
     dtype: StorageDtype = "float16",
@@ -353,10 +354,15 @@ def prepare_data(
     window_s        segment length in seconds
     hop_s           step between segments in seconds; None means no overlap
     short           clips shorter than window_s: "pad" with silence, "loop" the clip, or "drop" them
+    balance_padding when short == "pad", cut long clips from less-padded classes into variable-length
+                    chunks drawn from the most-padded class's valid_samples distribution and pad them,
+                    so models cannot use padding as a class shortcut
     min_std         segments quieter than this become all zeros after z-scoring
     feature_config  STFT / mel / MFCC settings
     train, val, test  split shares, must sum to 1; segments of one recording stay in one split
-    seed            random seed of the split
+    dataset_size    number of segments to keep across all splits (int) or proportion of segments in
+                    (0, 1] (float); None uses the whole dataset. Classes are kept balanced in size.
+    seed            random seed of the split (and subsampling when dataset_size is set)
     standardize     scale logmel / mfcc bands with train-split statistics
     dtype           on-disk precision for feature arrays: "float16" (default, halves disk space) or
                     "float32"; datasets always return float32
@@ -368,16 +374,18 @@ def prepare_data(
         raise ValueError(f"dtype must be one of {list(STORAGE_DTYPES)}, got {dtype!r}")
     if not np.isclose(train + val + test, 1.0):
         raise ValueError(f"split ratios must sum to 1, got {train + val + test}")
+    validate_dataset_size(dataset_size)
 
     raw_dir = Path(raw_dir).resolve()
     if not any(p.is_dir() and any(p.iterdir()) for p in raw_dir.iterdir() if not p.name.startswith(".")):
         raise FileNotFoundError(f"no audio found in {raw_dir}; download it first: uv run scripts/download_dads.py")
 
+    effective_balance = balance_padding and short == "pad"
     np_dtype = STORAGE_DTYPES[dtype]
     dataset_name = raw_dir.name
     processed_dir = PROJECT_ROOT / "data" / "processed" / dataset_name
     cleaning_dir = processed_dir / "cleaning"
-    segments_dir = processed_dir / segmentation.segments_dir_name(window_s, hop_s, short)
+    segments_dir = processed_dir / segmentation.segments_dir_name(window_s, hop_s, short, effective_balance)
     splits_dir = PROJECT_ROOT / "data" / "splits" / dataset_name / segments_dir.name
 
     # Each stage's settings include those of every earlier stage, so an upstream change invalidates it.
@@ -391,7 +399,13 @@ def prepare_data(
         verbose,
     )
 
-    seg_settings = {**clean_settings, "window_s": window_s, "hop_s": hop_s, "short": short}
+    seg_settings = {
+        **clean_settings,
+        "window_s": window_s,
+        "hop_s": hop_s,
+        "short": short,
+        "balance_padding": effective_balance,
+    }
     norm_settings = {**seg_settings, "min_std": min_std}
     spec_settings = {**norm_settings, "features": asdict(feature_config)}
     feat_settings: dict[Feature, dict] = {
@@ -454,6 +468,7 @@ def prepare_data(
                 window_s,
                 hop_s,
                 short,
+                effective_balance,
                 min_std,
                 feature_config,
                 missing,
@@ -475,17 +490,37 @@ def prepare_data(
 
     segments_rebuilt = ensure_features(requested, invalidate_upstream=force or cleaning_ran)
 
-    split_settings = {**seg_settings, "train": train, "val": val, "test": test, "seed": seed}
+    size_mode = None if dataset_size is None else ("fraction" if isinstance(dataset_size, float) else "count")
+    split_settings = {
+        **seg_settings,
+        "train": train,
+        "val": val,
+        "test": test,
+        "dataset_size": dataset_size,
+        "dataset_size_mode": size_mode,
+        "seed": seed,
+    }
     _run_stage(
         "split",
         splits_dir,
         split_settings,
-        lambda: summarize(split_dataset(segments_dir, {"train": train, "val": val, "test": test}, seed, splits_dir)),
+        lambda: summarize(
+            split_dataset(segments_dir, {"train": train, "val": val, "test": test}, seed, splits_dir, dataset_size)
+        ),
         force or cleaning_ran or segments_rebuilt,
         verbose,
     )
 
-    all_settings = {**spec_settings, "dtype": dtype, "train": train, "val": val, "test": test, "seed": seed}
+    all_settings = {
+        **spec_settings,
+        "dtype": dtype,
+        "train": train,
+        "val": val,
+        "test": test,
+        "dataset_size": dataset_size,
+        "dataset_size_mode": size_mode,
+        "seed": seed,
+    }
     feature_out: Feature | list[Feature] = feature if isinstance(feature, str) else list(feature)
     datasets = [load_dataset(segments_dir, split, feature_out, splits_dir, standardize) for split in ("train", "val", "test")]
     data = PreparedData(
