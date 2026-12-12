@@ -99,6 +99,33 @@ Downloads the dataset (~6.8 GB) from Hugging Face and writes every clip as a WAV
 | `--keep-parquet` | keep the downloaded Parquet files instead of deleting them after extraction |
 | `--out-dir PATH` | extract somewhere other than `data/raw/detection/` |
 
+### Adding aerial hard negatives (AeroSonicDB & MAD)
+
+To help the detector distinguish drones from helicopters and aircraft, you can ingest flying-vehicle clips from [AeroSonicDB](https://www.kaggle.com/datasets/gray8ed/audio-dataset-of-low-flying-aircraft-aerosonicdb/data) and [MAD](https://www.kaggle.com/datasets/junewookim/mad-dataset-military-audio-dataset/data) into `data/raw/detection/no_drone/aerial/` (filtered, trimmed, and resampled to 16 kHz mono WAV to match DADS):
+
+```bash
+# From locally downloaded folders or .zip archives:
+uv run scripts/ingest_aerial_negatives.py \
+    --aerosonic-dir ~/Downloads/aerosonicdb \
+    --mad-dir ~/Downloads/mad-dataset
+
+# Or auto-download (AeroSonicDB from Zenodo without login + MAD from Kaggle):
+uv run scripts/ingest_aerial_negatives.py --download-all
+```
+
+Pass `force=True` on your first `prepare_data()` call after adding raw files, and use `source_weights` so subsampling keeps a chosen share of aerial vehicles inside `no_drone`:
+
+```python
+data = prepare_data(
+    feature=["logmel", "mfcc"],
+    window_s=1.0,
+    short="drop",
+    dataset_size=10_000,
+    source_weights={"no_drone": {"aerial": 0.5, "*": 0.5}},
+    force=True,  # first run after adding raw files
+)
+```
+
 ## Preparing the data for training
 
 One call in a notebook runs the whole preprocessing and returns train / validation / test datasets:
@@ -150,6 +177,7 @@ All arguments are optional.
 | `feature_config` | `FeatureConfig()` | Spectrogram settings: `n_fft=400` (25 ms frames), `hop_length=160` (10 ms between frames), `n_mels=64`, `n_mfcc=20`, `fmin=0`, `fmax=8000`. Change with e.g. `FeatureConfig(n_mels=128)`, imported from `drone_detection.preprocessing.features`. |
 | `train`, `val`, `test` | `0.7`, `0.15`, `0.15` | Share of segments in each split. Must sum to 1. Applied to each label separately, so every split has the same drone / no-drone balance. |
 | `dataset_size` | `None` | How many segments to keep across all splits: an `int` gives that exact number of observations, a `float` in `(0, 1]` gives that proportion of the dataset, and `None` uses all data. Classes are kept balanced in size within each split without any recording crossing splits. |
+| `source_weights` | `None` | Optional per-label source mix, e.g. `{"no_drone": {"aerial": 0.5, "*": 0.5}}` (or fine-grained prefixes like `"aerial/mad_helicopter"`). Stratifies recording splits by source prefix and allocates subsampled segments according to those weights when `dataset_size` is set (`"*"` matches remaining files; weight `0` excludes a source). |
 | `seed` | `42` | Random seed for the split (and subsampling when `dataset_size` is set). The same seed always gives the same split. |
 | `standardize` | `True` | Scales each log-mel / MFCC frequency band to mean 0 and standard deviation 1, using statistics from the training split only. No effect on `"zscore"`. |
 | `dtype` | `"float16"` | On-disk precision for feature arrays: `"float16"` (default, halves disk space) or `"float32"`. Datasets always return `float32` batches. |

@@ -48,6 +48,8 @@ def _read_split(splits_dir: Path, split: str) -> tuple[np.ndarray, list[str]]:
 
 def band_stats(data: np.ndarray, indices: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Mean and std per band (axis 1) over all given segments and time frames."""
+    if len(indices) == 0:
+        raise ValueError("cannot compute standardization stats from an empty train split")
     total = np.zeros(data.shape[1], dtype=np.float64)
     total_sq = np.zeros(data.shape[1], dtype=np.float64)
     for start in range(0, len(indices), CHUNK_ROWS):
@@ -121,7 +123,10 @@ class SegmentDataset:
 
     def read_batch(self, positions: Sequence[int]) -> np.ndarray:
         """Inputs for several positions in this split, read from disk in one sorted pass."""
-        rows = self.indices[np.asarray(positions)]
+        pos = np.asarray(positions, dtype=np.int64)
+        if len(pos) == 0:
+            return np.empty((0, *self.data.shape[1:]), dtype=np.float32)
+        rows = self.indices[pos]
         order = np.argsort(rows)
         batch = np.empty((len(rows), *self.data.shape[1:]), dtype=np.float32)
         batch[order] = self._transform(self.data[rows[order]])

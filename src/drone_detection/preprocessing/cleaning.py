@@ -70,11 +70,12 @@ def inspect_file(raw_dir: Path, rel_path: str, label: str, min_duration_s: float
         return info
 
     info.sample_rate = sample_rate
-    info.duration_s = round(len(audio) / sample_rate, 4) if sample_rate else 0.0
+    raw_duration_s = len(audio) / sample_rate if sample_rate else 0.0
+    info.duration_s = round(raw_duration_s, 4)
 
     if audio.size == 0 or not np.any(audio):
         info.reason = "empty"
-    elif info.duration_s < min_duration_s:
+    elif raw_duration_s < min_duration_s:
         info.reason = "too_short"
     else:
         digest = hashlib.blake2b(digest_size=16)

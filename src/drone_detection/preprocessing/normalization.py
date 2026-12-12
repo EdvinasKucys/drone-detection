@@ -43,7 +43,11 @@ def zscore(
         x /= INT16_SCALE
 
     length = x.shape[1]
-    valid = np.full(len(x), length) if valid_samples is None else np.broadcast_to(np.asarray(valid_samples), (len(x),))
+    valid = (
+        np.full(len(x), length)
+        if valid_samples is None
+        else np.clip(np.broadcast_to(np.asarray(valid_samples), (len(x),)), 0, length)
+    )
     mask = np.arange(length)[None, :] < valid[:, None]
     count = np.maximum(valid, 1)[:, None]
 

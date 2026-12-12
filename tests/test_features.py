@@ -47,3 +47,25 @@ def test_extract_dataset(tmp_path):
     assert np.load(tmp_path / "logmel.npy").shape == (5, 64, 101)
     assert np.load(tmp_path / "mfcc.npy").shape == (5, 20, 101)
     assert json.loads((tmp_path / "features.json").read_text())["n_mels"] == 64
+
+
+def test_odd_n_fft_n_frames_matches_output_and_config_validation(tmp_path):
+    import pytest
+
+    cfg = FeatureConfig(n_fft=401, n_mels=16, n_mfcc=8)
+    x = np.random.default_rng(3).normal(size=(2, 16000)).astype(np.float32)
+    lm, mfcc = extract_features(x, cfg)
+    assert lm.shape == (2, 16, cfg.n_frames(16000))
+    assert mfcc.shape == (2, 8, cfg.n_frames(16000))
+
+    np.save(tmp_path / "segments_zscore.npy", x)
+    extract_dataset(tmp_path, cfg)
+    assert np.load(tmp_path / "logmel.npy").shape == (2, 16, 100)
+
+    with pytest.raises(ValueError, match="n_mfcc"):
+        FeatureConfig(n_mels=10, n_mfcc=20)
+    with pytest.raises(ValueError, match="fmax"):
+        FeatureConfig(sample_rate=8000, fmax=8000.0)
+    with pytest.raises(ValueError, match="n_fft"):
+        FeatureConfig(n_fft=0)
+

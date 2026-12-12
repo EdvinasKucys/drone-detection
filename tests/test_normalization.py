@@ -50,3 +50,9 @@ def test_normalize_dataset(tmp_path):
     assert silenced == 0
     np.testing.assert_allclose(out[1, :60], zscore(segments[1, :60]), atol=1e-5)
     assert not out[1, 60:].any()
+
+
+def test_valid_samples_clamped_to_length():
+    x = np.random.default_rng(4).integers(-3000, 3000, 100, dtype=np.int16)
+    np.testing.assert_allclose(zscore(x, valid_samples=500), zscore(x), atol=1e-6)
+

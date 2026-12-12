@@ -38,3 +38,14 @@ def test_clean_dataset(tmp_path):
         "no_drone/zero_length.wav": "unreadable",
     }
     assert next(i for i in removed if i.path == "drone/ok_copy.wav").duplicate_of == "drone/ok.wav"
+
+
+def test_too_short_not_masked_by_rounding(tmp_path):
+    from drone_detection.preprocessing.cleaning import inspect_file
+
+    (tmp_path / "drone").mkdir()
+    # 23,999 samples @ 48 kHz = 0.499979s (< 0.5s), which rounds to 0.5000 at 4 decimals.
+    sf.write(tmp_path / "drone" / "almost.wav", np.full(23999, 100, dtype=np.int16), 48000, subtype="PCM_16")
+    info = inspect_file(tmp_path, "drone/almost.wav", "drone", min_duration_s=0.5)
+    assert info.reason == "too_short"
+

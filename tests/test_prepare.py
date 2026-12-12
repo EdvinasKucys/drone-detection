@@ -267,3 +267,125 @@ def test_validation_errors(project, tmp_path):
     (empty / "drone").mkdir(parents=True)
     with pytest.raises(FileNotFoundError, match="download"):
         prepare_data(raw_dir=empty)
+
+
+def test_prepare_data_source_weights_and_caching(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(prepare_module, "PROJECT_ROOT", tmp_path)
+    rng = np.random.default_rng(7)
+    raw = tmp_path / "data" / "raw" / "detection"
+    (raw / "drone").mkdir(parents=True)
+    (raw / "no_drone").mkdir(parents=True)
+    (raw / "no_drone" / "aerial" / "mad_helicopter").mkdir(parents=True)
+
+    # 30 drone (2s each = 60 segs), 40 DADS no_drone (2s = 80 segs), 10 aerial no_drone (2s = 20 segs).
+    for i in range(30):
+        sf.write(raw / "drone" / f"dads_{i}.wav", rng.integers(-3000, 3000, 2 * SR, dtype=np.int16), SR, subtype="PCM_16")
+    for i in range(40):
+        sf.write(raw / "no_drone" / f"dads_{i}.wav", rng.integers(-3000, 3000, 2 * SR, dtype=np.int16), SR, subtype="PCM_16")
+    for i in range(10):
+        sf.write(
+            raw / "no_drone" / "aerial" / "mad_helicopter" / f"h_{i}.wav",
+            rng.integers(-3000, 3000, 2 * SR, dtype=np.int16),
+            SR,
+            subtype="PCM_16",
+        )
+
+    cfg = FeatureConfig(n_mels=16, n_mfcc=8)
+    sw = {"no_drone": {"aerial": 0.5, "*": 0.5}}
+    data = prepare_data(
+        raw_dir=raw,
+        window_s=1.0,
+        short="drop",
+        dataset_size=40,
+        source_weights=sw,
+        workers=1,
+        verbose=True,
+        feature_config=cfg,
+    )
+    assert len(data.train) + len(data.val) + len(data.test) == 40
+
+    # Check exact 50/50 split between aerial and DADS inside no_drone across all splits.
+    nd_rows = []
+    for name in ("train", "val", "test"):
+        with (data.splits_dir / f"{name}.csv").open() as f:
+            nd_rows.extend(r for r in csv.DictReader(f) if r["label"] == "no_drone")
+    assert len(nd_rows) == 20
+    assert sum(r["path"].startswith("no_drone/aerial/") for r in nd_rows) == 10
+    assert sum(r["path"].startswith("no_drone/dads_") for r in nd_rows) == 10
+
+    # Re-calling with same source_weights is fully cached (3/3 up to date).
+    capsys.readouterr()
+    prepare_data(
+        raw_dir=raw,
+        window_s=1.0,
+        short="drop",
+        dataset_size=40,
+        source_weights=sw,
+        workers=1,
+        verbose=True,
+        feature_config=cfg,
+    )
+    assert capsys.readouterr().out.count("up to date") == 3
+
+    # Changing source_weights only re-runs [split].
+    prepare_data(
+        raw_dir=raw,
+        window_s=1.0,
+        short="drop",
+        dataset_size=40,
+        source_weights={"no_drone": {"aerial": 0.25, "*": 0.75}},
+        workers=1,
+        verbose=True,
+        feature_config=cfg,
+    )
+    out = capsys.readouterr().out
+    assert out.count("up to date") == 2 and "[split] running" in out
+
+
+def test_gitkeep_only_raw_dir_raises_without_poisoning_cache(tmp_path, monkeypatch):
+    monkeypatch.setattr(prepare_module, "PROJECT_ROOT", tmp_path)
+    raw = tmp_path / "data" / "raw" / "detection"
+    (raw / "drone").mkdir(parents=True)
+    (raw / "no_drone").mkdir(parents=True)
+    (raw / "drone" / ".gitkeep").touch()
+    (raw / "no_drone" / ".gitkeep").touch()
+
+    with pytest.raises(FileNotFoundError, match="download"):
+        prepare_data(raw_dir=raw, workers=1, verbose=False)
+    assert not (tmp_path / "data" / "processed" / "detection" / "cleaning" / "_stage_cleaning.json").exists()
+
+
+def test_sample_rate_mismatch_with_feature_config_raises(tmp_path, monkeypatch):
+    monkeypatch.setattr(prepare_module, "PROJECT_ROOT", tmp_path)
+    raw = tmp_path / "data" / "raw" / "cls"
+    rng = np.random.default_rng(0)
+    for lbl in ("a", "b"):
+        (raw / lbl).mkdir(parents=True)
+        for i in range(4):
+            sf.write(raw / lbl / f"{i}.wav", rng.integers(-3000, 3000, 22050, dtype=np.int16), 22050, subtype="PCM_16")
+
+    # Default FeatureConfig assumes 16000 Hz -> must fail fast.
+    with pytest.raises(ValueError, match="sample rate"):
+        prepare_data(feature="logmel", raw_dir=raw, workers=1, verbose=False)
+
+    # zscore works, and lazy load("logmel") with mismatched FeatureConfig also fails fast.
+    zdata = prepare_data(feature="zscore", raw_dir=raw, workers=1, verbose=False, dtype="float32")
+    with pytest.raises(ValueError, match="sample rate"):
+        zdata.load("logmel")
+
+    # Matching FeatureConfig succeeds cleanly.
+    cfg_22k = FeatureConfig(sample_rate=22050, fmax=11025.0, n_mels=16, n_mfcc=8)
+    data = prepare_data(feature="logmel", raw_dir=raw, workers=1, verbose=False, feature_config=cfg_22k)
+    assert data.train[0][0].shape[0] == 16
+
+
+def test_negative_ratios_and_duplicate_features(project):
+    with pytest.raises(ValueError, match="non-negative"):
+        prepare_data(train=1.2, val=-0.1, test=-0.1, raw_dir=project)
+
+    cfg = FeatureConfig(n_mels=16, n_mfcc=8)
+    data = prepare_data(feature=["logmel", "logmel"], raw_dir=project, workers=1, verbose=False, feature_config=cfg)
+    assert data.feature == ["logmel"]
+    assert data.train.features == ["logmel"]
+
+

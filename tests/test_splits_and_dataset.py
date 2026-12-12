@@ -146,3 +146,190 @@ def test_dataset_features(segments_dir, tmp_path, feature, shape):
         np.testing.assert_allclose(X.std(axis=(0, 2)), 1, atol=1e-3)
         np.testing.assert_array_equal(test.mean, train.mean)
     assert len(train) + len(test) + len(SegmentDataset(segments_dir, "val", feature, splits_dir)) == 40
+
+
+def _source_rows(n_files, segments_per_file, label, prefix, start_index=0):
+    rows, index = [], start_index
+    for f in range(n_files):
+        for s in range(segments_per_file):
+            rows.append({"index": str(index), "path": f"{label}/{prefix}{f}.wav", "label": label, "start_s": str(s)})
+            index += 1
+    return rows
+
+
+def test_source_weights_50_50_split_and_no_leakage():
+    rows = (
+        _source_rows(200, 2, "drone", "dads_", start_index=0)  # 400
+        + _source_rows(300, 2, "no_drone", "dads_", start_index=400)  # 600
+        + _source_rows(60, 2, "no_drone", "aerial/mad_helicopter/m", start_index=1000)  # 120
+        + _source_rows(40, 2, "no_drone", "aerial/aerosonic_turboprop/a", start_index=1120)  # 80
+    )
+    ratios = {"train": 0.7, "val": 0.15, "test": 0.15}
+    sw = {"no_drone": {"aerial": 0.5, "*": 0.5}}
+
+    result = assign_splits(rows, ratios, seed=0, dataset_size=200, source_weights=sw)
+    assert sum(len(v) for v in result.values()) == 200
+
+    # Zero recording leakage across splits.
+    paths = {name: {r["path"] for r in split_rows} for name, split_rows in result.items()}
+    assert not (paths["train"] & paths["val"])
+    assert not (paths["train"] & paths["test"])
+    assert not (paths["val"] & paths["test"])
+
+    # Global class balance: 100 drone, 100 no_drone; inside no_drone: 50 aerial, 50 DADS (*).
+    all_kept = [r for split_rows in result.values() for r in split_rows]
+    assert sum(r["label"] == "drone" for r in all_kept) == 100
+    nd = [r for r in all_kept if r["label"] == "no_drone"]
+    assert len(nd) == 100
+    n_aerial = sum(r["path"].startswith("no_drone/aerial/") for r in nd)
+    n_dads = sum(r["path"].startswith("no_drone/dads_") for r in nd)
+    assert n_aerial == 50 and n_dads == 50
+
+    # Within each split, aerial and DADS stay balanced within 1.
+    for split_rows in result.values():
+        s_nd = [r for r in split_rows if r["label"] == "no_drone"]
+        s_aerial = sum(r["path"].startswith("no_drone/aerial/") for r in s_nd)
+        s_dads = sum(r["path"].startswith("no_drone/dads_") for r in s_nd)
+        assert abs(s_aerial - s_dads) <= 1
+
+    # Deterministic for same seed.
+    assert result == assign_splits(rows, ratios, seed=0, dataset_size=200, source_weights=sw)
+
+
+def test_source_weights_nested_prefix_precedence_and_capacity_capping():
+    rows = (
+        _source_rows(200, 1, "drone", "dads_", start_index=0)  # 200
+        + _source_rows(200, 1, "no_drone", "dads_", start_index=200)  # 200
+        + _source_rows(20, 1, "no_drone", "aerial/mad_helicopter/h", start_index=400)  # 20 (small cap)
+        + _source_rows(100, 1, "no_drone", "aerial/aerosonic_turboprop/t", start_index=420)  # 100
+    )
+    ratios = {"train": 0.6, "val": 0.2, "test": 0.2}
+    # Specific prefix aerial/mad_helicopter takes precedence over broader prefix aerial.
+    sw = {"no_drone": {"aerial/mad_helicopter": 0.25, "aerial": 0.25, "*": 0.5}}
+
+    # Request 200 total -> 100 no_drone -> ideal 25 heli (capped at 20), rest redistributed to aerial & *.
+    result = assign_splits(rows, ratios, seed=3, dataset_size=200, source_weights=sw)
+    nd = [r for split_rows in result.values() for r in split_rows if r["label"] == "no_drone"]
+    assert len(nd) == 100
+    n_heli = sum("mad_helicopter" in r["path"] for r in nd)
+    n_aero = sum("aerosonic_turboprop" in r["path"] for r in nd)
+    n_dads = sum("dads_" in r["path"] for r in nd)
+    assert n_heli == 20
+    assert n_aero + n_dads == 80
+    assert n_dads > n_aero  # 0.5 weight gets 2x the remaining budget of 0.25
+
+
+def test_source_weights_zero_weight_excludes_source():
+    rows = (
+        _source_rows(100, 1, "drone", "dads_", start_index=0)
+        + _source_rows(100, 1, "no_drone", "dads_", start_index=100)
+        + _source_rows(100, 1, "no_drone", "aerial/mad_helicopter/h", start_index=200)
+    )
+    ratios = {"train": 0.6, "val": 0.2, "test": 0.2}
+    result = assign_splits(
+        rows, ratios, seed=0, dataset_size=100, source_weights={"no_drone": {"aerial": 1.0, "*": 0.0}}
+    )
+    nd = [r for split_rows in result.values() for r in split_rows if r["label"] == "no_drone"]
+    assert len(nd) == 50
+    assert all(r["path"].startswith("no_drone/aerial/") for r in nd)
+
+
+def test_source_weights_validation_and_unmatched_errors():
+    rows = (
+        _source_rows(10, 1, "drone", "dads_", start_index=0)
+        + _source_rows(10, 1, "no_drone", "dads_", start_index=10)
+        + _source_rows(10, 1, "no_drone", "aerial/h", start_index=20)
+    )
+    ratios = {"train": 0.6, "val": 0.2, "test": 0.2}
+
+    # Missing '*' when unmatched files exist raises a clear error.
+    with pytest.raises(ValueError, match="not matched"):
+        assign_splits(rows, ratios, dataset_size=10, source_weights={"no_drone": {"aerial": 1.0}})
+
+    # Unknown label raises ValueError.
+    with pytest.raises(ValueError, match="unknown label"):
+        assign_splits(rows, ratios, dataset_size=10, source_weights={"no-drone": {"aerial": 0.5, "*": 0.5}})
+
+    # Invalid weight values.
+    for bad in [
+        {"no_drone": {}},
+        {"no_drone": {"aerial": -1.0, "*": 1.0}},
+        {"no_drone": {"aerial": 0.0, "*": 0.0}},
+        {"no_drone": {"aerial": True}},
+        {"no_drone": {"": 1.0}},
+        "invalid",
+    ]:
+        with pytest.raises(ValueError):
+            assign_splits(rows, ratios, dataset_size=10, source_weights=bad)
+
+
+def test_summarize_includes_source_breakdown(tmp_path):
+    from drone_detection.splits import summarize
+
+    rows = (
+        _source_rows(20, 1, "drone", "dads_", start_index=0)
+        + _source_rows(40, 1, "no_drone", "dads_", start_index=20)
+        + _source_rows(20, 1, "no_drone", "aerial/h", start_index=60)
+    )
+    with (tmp_path / "segments.csv").open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=["index", "path", "label", "start_s"])
+        writer.writeheader()
+        writer.writerows(rows)
+
+    splits_dir = split_dataset(
+        tmp_path,
+        {"train": 0.6, "val": 0.2, "test": 0.2},
+        seed=0,
+        splits_dir=tmp_path / "splits",
+        dataset_size=40,
+        source_weights={"no_drone": {"aerial": 0.5, "*": 0.5}},
+    )
+    summary = summarize(splits_dir)
+    assert "no_drone sources:" in summary
+    assert "aerial" in summary and "*" in summary
+
+
+def test_source_weights_zero_weight_excludes_without_dataset_size():
+    rows = (
+        _source_rows(20, 1, "drone", "dads_", start_index=0)
+        + _source_rows(20, 1, "no_drone", "dads_", start_index=20)
+        + _source_rows(20, 1, "no_drone", "aerial/h", start_index=40)
+    )
+    ratios = {"train": 0.6, "val": 0.2, "test": 0.2}
+    result = assign_splits(rows, ratios, seed=0, dataset_size=None, source_weights={"no_drone": {"aerial": 1.0, "*": 0.0}})
+    nd = [r for split_rows in result.values() for r in split_rows if r["label"] == "no_drone"]
+    assert len(nd) == 20
+    assert all(r["path"].startswith("no_drone/aerial/") for r in nd)
+
+
+def test_source_weights_missing_positive_source_raises_but_missing_zero_weight_ok():
+    rows = _source_rows(10, 1, "drone", "dads_", start_index=0) + _source_rows(10, 1, "no_drone", "dads_", start_index=10)
+    ratios = {"train": 0.6, "val": 0.2, "test": 0.2}
+
+    with pytest.raises(ValueError, match="matching no files"):
+        assign_splits(rows, ratios, dataset_size=10, source_weights={"no_drone": {"aerial": 0.5, "*": 0.5}})
+
+    # A zero-weight pattern that matches 0 files is allowed.
+    res = assign_splits(rows, ratios, dataset_size=10, source_weights={"no_drone": {"aerial": 0.0, "*": 1.0}})
+    assert sum(len(v) for v in res.values()) == 10
+
+
+def test_negative_split_ratios_rejected():
+    rows = _rows(10, 1, "drone")
+    with pytest.raises(ValueError, match="non-negative"):
+        assign_splits(rows, {"train": 1.2, "val": -0.1, "test": -0.1})
+
+
+def test_read_batch_empty_and_empty_train_stats(segments_dir, tmp_path):
+    splits_dir = split_dataset(segments_dir, {"train": 0.5, "val": 0.25, "test": 0.25}, splits_dir=tmp_path / "splits")
+    ds = SegmentDataset(segments_dir, "train", feature="logmel", splits_dir=splits_dir)
+    empty_batch = ds.read_batch([])
+    assert empty_batch.shape == (0, 4, 6) and empty_batch.dtype == np.float32
+
+    empty_train_splits = split_dataset(
+        segments_dir, {"train": 0.0, "val": 0.5, "test": 0.5}, splits_dir=tmp_path / "empty_train"
+    )
+    with pytest.raises(ValueError, match="empty train split"):
+        SegmentDataset(segments_dir, "val", feature="logmel", splits_dir=empty_train_splits, standardize=True)
+
+

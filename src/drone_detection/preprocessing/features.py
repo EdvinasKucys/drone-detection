@@ -36,8 +36,26 @@ class FeatureConfig:
     n_mfcc: int = 20
     top_db: float = 80.0  # per segment, log-mel values are clipped to max - top_db
 
+    def __post_init__(self) -> None:
+        if self.sample_rate <= 0:
+            raise ValueError(f"sample_rate must be positive, got {self.sample_rate}")
+        if self.n_fft <= 0 or self.hop_length <= 0:
+            raise ValueError(f"n_fft and hop_length must be positive, got n_fft={self.n_fft}, hop_length={self.hop_length}")
+        if self.n_mels <= 0 or self.n_mfcc <= 0:
+            raise ValueError(f"n_mels and n_mfcc must be positive, got n_mels={self.n_mels}, n_mfcc={self.n_mfcc}")
+        if self.n_mfcc > self.n_mels:
+            raise ValueError(f"n_mfcc ({self.n_mfcc}) cannot exceed n_mels ({self.n_mels})")
+        nyquist = self.sample_rate / 2.0
+        if not (0.0 <= self.fmin < self.fmax <= nyquist):
+            raise ValueError(f"must satisfy 0 <= fmin < fmax <= {nyquist}, got fmin={self.fmin}, fmax={self.fmax}")
+        if self.top_db <= 0:
+            raise ValueError(f"top_db must be positive, got {self.top_db}")
+
     def n_frames(self, n_samples: int) -> int:
-        return 1 + n_samples // self.hop_length
+        padded = n_samples + 2 * (self.n_fft // 2)
+        if padded < self.n_fft:
+            return 0
+        return 1 + (padded - self.n_fft) // self.hop_length
 
 
 @lru_cache

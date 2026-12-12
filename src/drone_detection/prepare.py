@@ -16,6 +16,7 @@ it ran with so re-running a notebook skips up-to-date work.
 
 import csv
 import json
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from time import perf_counter
@@ -29,7 +30,7 @@ from drone_detection.dataset import FEATURE_FILES, Feature, MultiFeatureDataset,
 from drone_detection.preprocessing import cleaning, features, normalization, segmentation
 from drone_detection.preprocessing.features import FeatureConfig
 from drone_detection.preprocessing.segmentation import ShortMode
-from drone_detection.splits import split_dataset, summarize, validate_dataset_size
+from drone_detection.splits import split_dataset, summarize, validate_dataset_size, validate_source_weights
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 STAGE_FILE = "_stage_{}.json"
@@ -70,8 +71,10 @@ class PreparedData:
         requested = _normalize_features(feature)
         if self._ensure_features is not None:
             self._ensure_features(requested)
+        feature_out: Feature | list[Feature] = feature if isinstance(feature, str) else requested
         return tuple(
-            load_dataset(self.segments_dir, split, feature, self.splits_dir, standardize) for split in ("train", "val", "test")
+            load_dataset(self.segments_dir, split, feature_out, self.splits_dir, standardize)
+            for split in ("train", "val", "test")
         )
 
     def summary(self) -> str:
@@ -161,10 +164,36 @@ def _extract_mfcc_from_logmel(segments_dir: Path, feature_config: FeatureConfig,
     _write_features_json(segments_dir, feature_config, "logmel.npy")
 
 
+def _has_audio_files(raw_dir: Path) -> bool:
+    if not raw_dir.is_dir():
+        return False
+    for label_dir in raw_dir.iterdir():
+        if not label_dir.is_dir() or label_dir.name.startswith("."):
+            continue
+        for path in label_dir.rglob("*"):
+            if path.is_file() and not path.name.startswith(".") and path.suffix.lower() in cleaning.AUDIO_EXTENSIONS:
+                return True
+    return False
+
+
+def _validate_feature_sample_rate(sample_rate: int, feature_config: FeatureConfig) -> None:
+    if sample_rate != feature_config.sample_rate:
+        raise ValueError(
+            f"audio sample rate ({sample_rate} Hz) does not match feature_config.sample_rate "
+            f"({feature_config.sample_rate} Hz); resample audio or pass "
+            f"FeatureConfig(sample_rate={sample_rate}, fmax={sample_rate / 2})"
+        )
+
+
 def _extract_from_zscore(
-    segments_dir: Path, missing: list[Feature], feature_config: FeatureConfig, np_dtype: np.dtype
+    kept_csv: Path, segments_dir: Path, missing: list[Feature], feature_config: FeatureConfig, np_dtype: np.dtype
 ) -> None:
     """Compute logmel.npy and/or mfcc.npy from an up-to-date segments_zscore.npy."""
+    with Path(kept_csv).open() as f:
+        first = next(csv.DictReader(f), None)
+    if first is not None:
+        _validate_feature_sample_rate(int(first["sample_rate"]), feature_config)
+
     zscore_arr = np.load(segments_dir / FEATURE_FILES["zscore"], mmap_mode="r")
     n, n_samples = zscore_arr.shape
     n_frames = feature_config.n_frames(n_samples)
@@ -222,6 +251,8 @@ def _stream_segments_and_features(
     if len(sample_rates) != 1:
         raise ValueError(f"all files must share one sample rate, found {sorted(sample_rates)}; resample first")
     sample_rate = sample_rates.pop()
+    if "logmel" in missing or "mfcc" in missing:
+        _validate_feature_sample_rate(sample_rate, feature_config)
     window = round(window_s * sample_rate)
     hop = round((hop_s if hop_s is not None else window_s) * sample_rate)
 
@@ -337,6 +368,7 @@ def prepare_data(
     val: float = 0.15,
     test: float = 0.15,
     dataset_size: int | float | None = None,
+    source_weights: Mapping[str, Mapping[str, float]] | None = None,
     seed: int = 42,
     standardize: bool = True,
     dtype: StorageDtype = "float16",
@@ -362,6 +394,9 @@ def prepare_data(
     train, val, test  split shares, must sum to 1; segments of one recording stay in one split
     dataset_size    number of segments to keep across all splits (int) or proportion of segments in
                     (0, 1] (float); None uses the whole dataset. Classes are kept balanced in size.
+    source_weights  optional per-label source mix, e.g. {"no_drone": {"aerial": 0.5, "*": 0.5}};
+                    stratifies recording splits by source prefix and weights subsampling when
+                    dataset_size is set
     seed            random seed of the split (and subsampling when dataset_size is set)
     standardize     scale logmel / mfcc bands with train-split statistics
     dtype           on-disk precision for feature arrays: "float16" (default, halves disk space) or
@@ -372,12 +407,15 @@ def prepare_data(
     requested = _normalize_features(feature)
     if dtype not in STORAGE_DTYPES:
         raise ValueError(f"dtype must be one of {list(STORAGE_DTYPES)}, got {dtype!r}")
+    if any(r < 0 or not np.isfinite(r) for r in (train, val, test)):
+        raise ValueError(f"split ratios must be finite and non-negative, got train={train}, val={val}, test={test}")
     if not np.isclose(train + val + test, 1.0):
         raise ValueError(f"split ratios must sum to 1, got {train + val + test}")
     validate_dataset_size(dataset_size)
+    norm_source_weights = validate_source_weights(source_weights)
 
     raw_dir = Path(raw_dir).resolve()
-    if not any(p.is_dir() and any(p.iterdir()) for p in raw_dir.iterdir() if not p.name.startswith(".")):
+    if not _has_audio_files(raw_dir):
         raise FileNotFoundError(f"no audio found in {raw_dir}; download it first: uv run scripts/download_dads.py")
 
     effective_balance = balance_padding and short == "pad"
@@ -459,7 +497,7 @@ def prepare_data(
             and _marker_matches(segments_dir, "feature_zscore", feat_settings["zscore"])
             and (segments_dir / FEATURE_FILES["zscore"]).exists()
         ):
-            _extract_from_zscore(segments_dir, missing, feature_config, np_dtype)
+            _extract_from_zscore(cleaning_dir / "kept.csv", segments_dir, missing, feature_config, np_dtype)
         else:
             silenced = _stream_segments_and_features(
                 cleaning_dir / "kept.csv",
@@ -498,6 +536,7 @@ def prepare_data(
         "test": test,
         "dataset_size": dataset_size,
         "dataset_size_mode": size_mode,
+        "source_weights": norm_source_weights,
         "seed": seed,
     }
     _run_stage(
@@ -505,7 +544,14 @@ def prepare_data(
         splits_dir,
         split_settings,
         lambda: summarize(
-            split_dataset(segments_dir, {"train": train, "val": val, "test": test}, seed, splits_dir, dataset_size)
+            split_dataset(
+                segments_dir,
+                {"train": train, "val": val, "test": test},
+                seed,
+                splits_dir,
+                dataset_size,
+                norm_source_weights,
+            )
         ),
         force or cleaning_ran or segments_rebuilt,
         verbose,
@@ -519,9 +565,10 @@ def prepare_data(
         "test": test,
         "dataset_size": dataset_size,
         "dataset_size_mode": size_mode,
+        "source_weights": norm_source_weights,
         "seed": seed,
     }
-    feature_out: Feature | list[Feature] = feature if isinstance(feature, str) else list(feature)
+    feature_out: Feature | list[Feature] = feature if isinstance(feature, str) else requested
     datasets = [load_dataset(segments_dir, split, feature_out, splits_dir, standardize) for split in ("train", "val", "test")]
     data = PreparedData(
         feature_out,
